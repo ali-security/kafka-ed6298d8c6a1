@@ -17,11 +17,14 @@
 package org.apache.kafka.common.record;
 
 import org.apache.kafka.common.errors.UnsupportedCompressionTypeException;
+import org.apache.kafka.common.utils.BufferSupplier;
+import org.apache.kafka.common.utils.CloseableIterator;
 import org.apache.kafka.common.utils.Time;
 import org.apache.kafka.common.utils.Utils;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 public class RecordsUtil {
@@ -41,6 +44,29 @@ public class RecordsUtil {
      */
     protected static ConvertedRecords<MemoryRecords> downConvert(Iterable<? extends RecordBatch> batches, byte toMagic,
                                                                  long firstOffset, Time time) {
+        return downConvert(batches, toMagic, firstOffset, time, Records.SOFT_MAX_ARRAY_LENGTH);
+    }
+
+    /**
+     * Down convert batches to the provided message format version. The first offset parameter is only relevant in the
+     * conversion from uncompressed v2 or higher to v1 or lower. The reason is that uncompressed records in v0 and v1
+     * are not batched (put another way, each batch always has 1 record).
+     *
+     * If a client requests records in v1 format starting from the middle of an uncompressed batch in v2 format, we
+     * need to drop records from the batch during the conversion. Some versions of librdkafka rely on this for
+     * correctness.
+     *
+     * The temporaryMemoryBytes computation assumes that the batches are not loaded into the heap
+     * (via classes like FileChannelRecordBatch) before this method is called. This is the case in the broker (we
+     * only load records into the heap when down converting), but it's not for the producer. However, down converting
+     * in the producer is very uncommon and the extra complexity to handle that case is not worth it.
+     *
+     * Any record whose declared (decompressed) body size exceeds {@code maxRecordBodySize} is rejected with a
+     * {@link RecordSizeLimitExceededException} before its body buffer is allocated. Pass
+     * {@link Records#SOFT_MAX_ARRAY_LENGTH} for no limit beyond the array-length ceiling.
+     */
+    protected static ConvertedRecords<MemoryRecords> downConvert(Iterable<? extends RecordBatch> batches, byte toMagic,
+                                                                 long firstOffset, Time time, int maxRecordBodySize) {
         // maintain the batch along with the decompressed records to avoid the need to decompress again
         List<RecordBatchAndRecords> recordBatchAndRecordsList = new ArrayList<>();
         int totalSizeEstimate = 0;
@@ -60,12 +86,7 @@ public class RecordsUtil {
                 totalSizeEstimate += batch.sizeInBytes();
                 recordBatchAndRecordsList.add(new RecordBatchAndRecords(batch, null, null));
             } else {
-                List<Record> records = new ArrayList<>();
-                for (Record record : batch) {
-                    // See the method javadoc for an explanation
-                    if (toMagic > RecordBatch.MAGIC_VALUE_V1 || batch.isCompressed() || record.offset() >= firstOffset)
-                        records.add(record);
-                }
+                List<Record> records = recordsToConvert(batch, toMagic, firstOffset, maxRecordBodySize);
                 if (records.isEmpty())
                     continue;
                 final long baseOffset;
@@ -99,6 +120,24 @@ public class RecordsUtil {
         RecordConversionStats stats = new RecordConversionStats(temporaryMemoryBytes, numRecordsConverted,
                 time.nanoseconds() - startNanos);
         return new ConvertedRecords<>(MemoryRecords.readableRecords(buffer), stats);
+    }
+
+    private static List<Record> recordsToConvert(RecordBatch batch, byte toMagic, long firstOffset, int maxRecordBodySize) {
+        // Like the regular iterator, skip empty v2 batches without opening a decompression stream
+        Integer count = batch.countOrNull();
+        if (count != null && count == 0)
+            return Collections.emptyList();
+
+        List<Record> records = new ArrayList<>();
+        try (CloseableIterator<Record> iterator = batch.streamingIterator(BufferSupplier.NO_CACHING, maxRecordBodySize)) {
+            while (iterator.hasNext()) {
+                Record record = iterator.next();
+                // See the javadoc of downConvert for an explanation
+                if (toMagic > RecordBatch.MAGIC_VALUE_V1 || batch.isCompressed() || record.offset() >= firstOffset)
+                    records.add(record);
+            }
+        }
+        return records;
     }
 
     /**
